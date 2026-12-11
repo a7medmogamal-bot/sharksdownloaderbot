@@ -1,55 +1,92 @@
 
-import { load } from "cheerio";
+import * as cheerio from "cheerio";
 import JSZip from "jszip";
 import ipaddr from "ipaddr.js";
-import { Agent, fetch } from "undici";
 import dns from "node:dns";
 import net from "node:net";
-import { createHash } from "node:crypto";
+import crypto from "node:crypto";
+import { Agent, fetch } from "undici";
 
 const TOKEN = process.env.BOT_TOKEN;
 const SECRET = process.env.WEBHOOK_SECRET;
 
-const API = `https://api.telegram.org/bot${TOKEN}`;
+const TG = `https://api.telegram.org/bot${TOKEN}`;
 
-const LIMITS = {
-  pages: 8,
-  files: 40,
-  fileSize: 2 * 1024 * 1024,
-  totalSize: 12 * 1024 * 1024,
-  zipSize: 45 * 1024 * 1024,
-  timeout: 8000,
-  redirects: 3
+const CONFIG = {
+  MAX_PAGES: 10,
+  MAX_FILES: 50,
+  MAX_FILE_SIZE: 3 * 1024 * 1024,
+  MAX_TOTAL_SIZE: 20 * 1024 * 1024,
+  MAX_ZIP_SIZE: 25 * 1024 * 1024,
+  TIMEOUT: 4000,
+  MAX_REDIRECTS: 3,
+  MAX_DURATION: 38000
 };
 
-const dnsLookup = (hostname, options, callback) => {
+const EXTENSIONS = new Set([
+  ".html", ".htm",
+  ".css",
+  ".js", ".mjs",
+  ".json",
+  ".xml",
+  ".txt", ".md",
+  ".py",
+  ".png", ".jpg", ".jpeg",
+  ".gif", ".webp", ".svg", ".ico",
+  ".woff", ".woff2", ".ttf", ".otf",
+  ".eot",
+  ".mp3", ".mp4", ".webm",
+  ".pdf"
+]);
+
+const CONTENT_TYPES = [
+  "text/html",
+  "text/css",
+  "text/javascript",
+  "application/javascript",
+  "application/json",
+  "application/xml",
+  "text/xml",
+  "text/plain",
+  "image/",
+  "font/",
+  "audio/",
+  "video/",
+  "application/pdf",
+  "application/wasm"
+];
+
+function safeIP(address) {
+  try {
+    let parsed = ipaddr.parse(address);
+
+    if (
+      parsed.kind() === "ipv6" &&
+      parsed.isIPv4MappedAddress()
+    ) {
+      parsed = parsed.toIPv4Address();
+    }
+
+    return parsed.range() === "unicast";
+  } catch {
+    return false;
+  }
+}
+
+function safeLookup(host, options, callback) {
   dns.lookup(
-    hostname,
+    host,
     { all: true, verbatim: true },
     (error, addresses) => {
       if (error) return callback(error);
 
-      if (!addresses.length) {
-        return callback(new Error("DNS lookup failed"));
-      }
-
-      try {
-        for (const item of addresses) {
-          const parsed = ipaddr.parse(item.address);
-
-          let range = parsed.range();
-
-          if (parsed.kind() === "ipv6" &&
-              range === "ipv4Mapped") {
-            range = parsed.toIPv4Address().range();
-          }
-
-          if (range !== "unicast") {
-            throw new Error("Private or restricted IP blocked");
-          }
-        }
-      } catch (error) {
-        return callback(error);
+      if (
+        !addresses.length ||
+        addresses.some(item => !safeIP(item.address))
+      ) {
+        return callback(
+          new Error("Restricted network address")
+        );
       }
 
       if (options.all) {
@@ -63,39 +100,33 @@ const dnsLookup = (hostname, options, callback) => {
       );
     }
   );
-};
+}
 
 function validateURL(value, origin) {
   const url = new URL(value);
 
   if (!["http:", "https:"].includes(url.protocol)) {
-    throw new Error("Unsupported protocol");
+    throw new Error("Unsupported URL protocol");
   }
 
   if (url.username || url.password) {
-    throw new Error("Credentials are not allowed");
-  }
-
-  if (net.isIP(url.hostname)) {
-    throw new Error("IP addresses are not allowed");
-  }
-
-  if (
-    url.port &&
-    !["80", "443"].includes(url.port)
-  ) {
-    throw new Error("Unsupported port");
+    throw new Error("URL credentials are not allowed");
   }
 
   const host = url.hostname.toLowerCase();
 
   if (
+    net.isIP(host) ||
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal")
   ) {
     throw new Error("Restricted hostname");
+  }
+
+  if (url.port && !["80", "443"].includes(url.port)) {
+    throw new Error("Restricted port");
   }
 
   if (origin && url.origin !== origin) {
@@ -107,38 +138,32 @@ function validateURL(value, origin) {
   return url;
 }
 
-async function safeFetch(value, origin, limit) {
+async function fetchPublic(value, origin, limit) {
   let url = validateURL(value, origin);
 
-  for (let i = 0; i <= LIMITS.redirects; i++) {
+  for (let i = 0; i <= CONFIG.MAX_REDIRECTS; i++) {
     const agent = new Agent({
-      connect: {
-        lookup: dnsLookup
-      }
+      connect: { lookup: safeLookup }
     });
 
-    let response;
-
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         dispatcher: agent,
         redirect: "manual",
-        signal: AbortSignal.timeout(LIMITS.timeout),
+        signal: AbortSignal.timeout(CONFIG.TIMEOUT),
         headers: {
-          "User-Agent": "SharksDownloaderBot/1.0",
-          "Accept": "text/html,text/css,*/*"
+          "User-Agent": "SharksDownloaderBot/2.0",
+          "Accept": "*/*"
         }
       });
 
-      if (
-        [301, 302, 303, 307, 308].includes(response.status)
-      ) {
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
 
         await response.body?.cancel();
 
-        if (!location || i === LIMITS.redirects) {
-          throw new Error("Too many redirects");
+        if (!location || i === CONFIG.MAX_REDIRECTS) {
+          throw new Error("Redirect limit reached");
         }
 
         url = validateURL(
@@ -150,14 +175,20 @@ async function safeFetch(value, origin, limit) {
       }
 
       if (!response.ok) {
+        await response.body?.cancel();
         throw new Error(`HTTP ${response.status}`);
       }
+
+      const type = (
+        response.headers.get("content-type") || ""
+      ).toLowerCase();
 
       const length = Number(
         response.headers.get("content-length") || 0
       );
 
       if (length > limit) {
+        await response.body?.cancel();
         throw new Error("File too large");
       }
 
@@ -166,23 +197,23 @@ async function safeFetch(value, origin, limit) {
       let size = 0;
 
       while (true) {
-        const { done, value: chunk } = await reader.read();
+        const { done, value } = await reader.read();
 
         if (done) break;
 
-        size += chunk.length;
+        size += value.length;
 
         if (size > limit) {
           await reader.cancel();
-          throw new Error("File size limit exceeded");
+          throw new Error("File size exceeded");
         }
 
-        chunks.push(Buffer.from(chunk));
+        chunks.push(Buffer.from(value));
       }
 
       return {
         buffer: Buffer.concat(chunks),
-        type: response.headers.get("content-type") || "",
+        type,
         url
       };
 
@@ -191,67 +222,114 @@ async function safeFetch(value, origin, limit) {
     }
   }
 
-  throw new Error("Request failed");
+  throw new Error("Download failed");
 }
 
-function cleanName(value) {
-  return value
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-    .replace(/\.\./g, "_")
-    .slice(0, 180);
+function extension(url, type = "") {
+  const pathname = new URL(url).pathname.toLowerCase();
+
+  const match = pathname.match(/\.([a-z0-9]{1,8})$/);
+
+  if (match) return "." + match[1];
+
+  if (type.includes("text/html")) return ".html";
+  if (type.includes("text/css")) return ".css";
+  if (type.includes("javascript")) return ".js";
+  if (type.includes("json")) return ".json";
+  if (type.includes("xml")) return ".xml";
+  if (type.includes("text/plain")) return ".txt";
+  if (type.includes("svg")) return ".svg";
+  if (type.includes("png")) return ".png";
+  if (type.includes("jpeg")) return ".jpg";
+
+  return "";
 }
 
-function archivePath(url, isPage = false) {
-  let pathname = decodeURIComponent(url.pathname);
-
-  let parts = pathname.split("/")
+function cleanPath(path) {
+  return path
+    .split("/")
     .filter(Boolean)
-    .map(cleanName);
+    .map(part =>
+      part
+        .replace(/[<>:"\\|?*\x00-\x1f]/g, "_")
+        .replace(/\.\./g, "_")
+        .slice(0, 100)
+    )
+    .join("/");
+}
 
-  if (!parts.length) {
-    parts = ["index.html"];
+function filePath(url, type) {
+  const parsed = new URL(url);
+
+  let path = decodeURIComponent(parsed.pathname);
+
+  if (path.endsWith("/")) {
+    path += "index";
   }
 
-  let last = parts[parts.length - 1];
+  let ext = extension(url, type);
 
-  if (isPage) {
-    if (!last.toLowerCase().endsWith(".html")) {
-      parts.push("index.html");
-    }
-  } else if (
-    !last.includes(".") ||
-    last.endsWith(".")
-  ) {
-    parts[parts.length - 1] = "resource_" +
-      createHash("sha1")
-        .update(url.href)
-        .digest("hex")
-        .slice(0, 8);
-  }
-
-  if (url.search) {
-    const index = parts.length - 1;
-    const item = parts[index];
-    const dot = item.lastIndexOf(".");
-
-    const suffix = createHash("sha1")
-      .update(url.href)
+  if (!ext) {
+    path += "_" + crypto
+      .createHash("sha1")
+      .update(url)
       .digest("hex")
       .slice(0, 8);
-
-    parts[index] = dot > 0
-      ? `${item.slice(0, dot)}_${suffix}${item.slice(dot)}`
-      : `${item}_${suffix}`;
   }
 
-  return parts.join("/");
+  if (!path.includes(".")) {
+    path += ext || ".bin";
+  }
+
+  const query = parsed.search
+    ? "_" + crypto
+        .createHash("sha1")
+        .update(parsed.search)
+        .digest("hex")
+        .slice(0, 7)
+    : "";
+
+  if (query) {
+    const dot = path.lastIndexOf(".");
+    path = path.slice(0, dot) + query + path.slice(dot);
+  }
+
+  return cleanPath(path);
 }
 
-function extractURLs($, base, origin) {
-  const results = new Set();
+function allowedType(type, url) {
+  if (!type) return false;
 
-  function add(value) {
-    if (!value || value.startsWith("#")) return;
+  if (
+    type.includes("text/html") ||
+    type.includes("text/css") ||
+    type.includes("javascript") ||
+    type.includes("json") ||
+    type.includes("xml") ||
+    type.includes("text/plain") ||
+    type.includes("image/") ||
+    type.includes("font/") ||
+    type.includes("audio/") ||
+    type.includes("video/") ||
+    type.includes("application/pdf") ||
+    type.includes("application/wasm")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isHTML(type) {
+  return type.includes("text/html");
+}
+
+function getLinks($, base, origin) {
+  const links = new Set();
+  const pages = new Set();
+
+  function add(value, isPage = false) {
+    if (!value) return;
 
     try {
       const url = validateURL(
@@ -259,178 +337,196 @@ function extractURLs($, base, origin) {
         origin
       );
 
-      results.add(url.href);
+      if (isPage) {
+        pages.add(url.href);
+      } else {
+        links.add(url.href);
+      }
     } catch {}
   }
 
-  $("script[src], img[src], iframe[src], source[src], video[poster], audio[src], link[rel='stylesheet'][href], link[rel='icon'][href], link[rel='preload'][href]")
-    .each((_, el) => {
-      const node = $(el);
+  $("a[href], area[href]").each((_, el) => {
+    add($(el).attr("href"), true);
+  });
 
-      add(
-        node.attr("src") ||
-        node.attr("poster") ||
-        node.attr("href")
-      );
-    });
+  $(
+    "script[src], img[src], source[src], video[poster]," +
+    "audio[src], iframe[src], link[href]"
+  ).each((_, el) => {
+    const node = $(el);
 
-  $("img[srcset], source[srcset]").each((_, el) => {
-    const srcset = $(el).attr("srcset") || "";
+    add(
+      node.attr("src") ||
+      node.attr("poster") ||
+      node.attr("href")
+    );
+  });
 
-    srcset.split(",").forEach(item => {
+  $("[srcset]").each((_, el) => {
+    const value = $(el).attr("srcset") || "";
+
+    value.split(",").forEach(item => {
       add(item.trim().split(/\s+/)[0]);
     });
   });
 
-  $("[style]").each((_, el) => {
-    const css = $(el).attr("style") || "";
-    extractCSSURLs(css, base, origin).forEach(x => results.add(x));
+  $("style, [style]").each((_, el) => {
+    const css =
+      $(el).attr("style") ||
+      $(el).html() ||
+      "";
+
+    const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
+
+    let match;
+
+    while ((match = regex.exec(css))) {
+      add(match[1]);
+    }
   });
 
-  $("style").each((_, el) => {
-    const css = $(el).html() || "";
-    extractCSSURLs(css, base, origin).forEach(x => results.add(x));
-  });
-
-  $("a[href]").each((_, el) => {
-    add($(el).attr("href"));
-  });
-
-  return [...results];
+  return {
+    pages: [...pages],
+    assets: [...links]
+  };
 }
 
-function extractCSSURLs(css, base, origin) {
-  const results = [];
+function looksLikeResource(url) {
+  const ext = extension(url);
 
-  const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
-
-  let match;
-
-  while ((match = regex.exec(css))) {
-    try {
-      const url = validateURL(
-        new URL(match[1], base).href,
-        origin
-      );
-
-      results.push(url.href);
-    } catch {}
-  }
-
-  return results;
-}
-
-function isAssetAllowed(type, url) {
-  const mime = type.toLowerCase();
-
-  if (
-    mime.includes("text/html") ||
-    mime.includes("application/json") ||
-    mime.includes("application/xml")
-  ) {
-    return false;
-  }
-
-  if (
-    mime.startsWith("image/") ||
-    mime.startsWith("font/") ||
-    mime.startsWith("audio/") ||
-    mime.startsWith("video/") ||
-    mime.includes("javascript") ||
-    mime.includes("text/css") ||
-    mime.includes("application/font")
-  ) {
-    return true;
-  }
-
-  return /\.(css|js|mjs|png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf|eot)$/i
-    .test(new URL(url).pathname);
+  return EXTENSIONS.has(ext);
 }
 
 async function archiveWebsite(input) {
   const start = validateURL(input);
   const origin = start.origin;
 
-  const pagesQueue = [start.href];
-  const visitedPages = new Set();
-  const assetsQueue = new Set();
+  const started = Date.now();
 
+  const pages = [start.href];
+  const visited = new Set();
+  const assets = new Set();
   const files = new Map();
 
-  let totalSize = 0;
+  let total = 0;
   let skipped = 0;
 
-  function addFile(path, buffer) {
-    if (files.size >= LIMITS.files) {
-      return false;
-    }
+  function expired() {
+    return Date.now() - started > CONFIG.MAX_DURATION;
+  }
 
-    if (totalSize + buffer.length > LIMITS.totalSize) {
+  function save(path, buffer) {
+    if (files.size >= CONFIG.MAX_FILES) return false;
+
+    if (total + buffer.length > CONFIG.MAX_TOTAL_SIZE) {
       return false;
     }
 
     if (files.has(path)) return true;
 
     files.set(path, buffer);
-    totalSize += buffer.length;
+    total += buffer.length;
 
     return true;
   }
 
+  // Collect linked HTML pages and resources.
   while (
-    pagesQueue.length &&
-    visitedPages.size < LIMITS.pages
+    pages.length &&
+    visited.size < CONFIG.MAX_PAGES &&
+    !expired()
   ) {
-    const pageURL = pagesQueue.shift();
+    const current = pages.shift();
 
-    if (visitedPages.has(pageURL)) continue;
+    if (visited.has(current)) continue;
 
-    visitedPages.add(pageURL);
+    visited.add(current);
 
     try {
-      const result = await safeFetch(
-        pageURL,
+      const result = await fetchPublic(
+        current,
         origin,
-        LIMITS.fileSize
+        CONFIG.MAX_FILE_SIZE
       );
 
-      if (!result.type.toLowerCase().includes("text/html")) {
+      if (!isHTML(result.type)) {
         skipped++;
         continue;
       }
 
-      const html = result.buffer.toString("utf8");
-
-      const $ = load(html);
-
-      const pagePath = archivePath(
-        new URL(pageURL),
-        true
+      const $ = cheerio.load(
+        result.buffer.toString("utf8")
       );
 
-      if (!addFile(pagePath, result.buffer)) {
+      const path = filePath(current, result.type);
+
+      if (!save(path, result.buffer)) {
         skipped++;
-        break;
+        continue;
       }
 
-      const discovered = extractURLs(
-        $,
-        pageURL,
-        origin
+      const found = getLinks($, current, origin);
+
+      for (const page of found.pages) {
+        if (
+          visited.size + pages.length < CONFIG.MAX_PAGES &&
+          !visited.has(page) &&
+          !looksLikeResource(page)
+        ) {
+          pages.push(page);
+        }
+      }
+
+      for (const asset of found.assets) {
+        assets.add(asset);
+      }
+
+    } catch {
+      skipped++;
+    }
+  }
+
+  // Download publicly linked resources.
+  for (const asset of assets) {
+    if (expired() || files.size >= CONFIG.MAX_FILES) break;
+
+    try {
+      if (!looksLikeResource(asset)) continue;
+
+      const result = await fetchPublic(
+        asset,
+        origin,
+        CONFIG.MAX_FILE_SIZE
       );
 
-      for (const value of discovered) {
-        const url = new URL(value);
+      if (!allowedType(result.type, asset)) {
+        skipped++;
+        continue;
+      }
 
-        if (
-          url.pathname.match(/\.(css|js|mjs|png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf)$/i)
-        ) {
-          assetsQueue.add(value);
-        } else if (
-          !visitedPages.has(value) &&
-          pagesQueue.length < LIMITS.pages
-        ) {
-          pagesQueue.push(value);
+      const path = filePath(asset, result.type);
+
+      if (!save(path, result.buffer)) {
+        skipped++;
+      }
+
+      // Collect files referenced by CSS.
+      if (result.type.includes("text/css")) {
+        const css = result.buffer.toString("utf8");
+
+        const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
+
+        let match;
+
+        while ((match = regex.exec(css))) {
+          try {
+            const nested = validateURL(
+              new URL(match[1], asset).href,
+              origin
+            );
+
+            assets.add(nested.href);
+          } catch {}
         }
       }
 
@@ -439,61 +535,10 @@ async function archiveWebsite(input) {
     }
   }
 
-  const processedAssets = new Set();
-
-  while (
-    assetsQueue.size &&
-    files.size < LIMITS.files
-  ) {
-    const assetURL = [...assetsQueue].find(
-      x => !processedAssets.has(x)
-    );
-
-    if (!assetURL) break;
-
-    processedAssets.add(assetURL);
-
-    try {
-      const result = await safeFetch(
-        assetURL,
-        origin,
-        LIMITS.fileSize
-      );
-
-      if (!isAssetAllowed(result.type, assetURL)) {
-        skipped++;
-        continue;
-      }
-
-      const path = archivePath(
-        new URL(assetURL),
-        false
-      );
-
-      if (!addFile(path, result.buffer)) {
-        skipped++;
-        continue;
-      }
-
-      if (result.type.toLowerCase().includes("text/css")) {
-        const css = result.buffer.toString("utf8");
-
-        const nested = extractCSSURLs(
-          css,
-          assetURL,
-          origin
-        );
-
-        nested.forEach(x => assetsQueue.add(x));
-      }
-
-    } catch {
-      skipped++;
-    }
-  }
-
   if (!files.size) {
-    throw new Error("No downloadable resources found");
+    throw new Error(
+      "No publicly accessible source files found."
+    );
   }
 
   const zip = new JSZip();
@@ -503,38 +548,44 @@ async function archiveWebsite(input) {
   }
 
   zip.file(
-    "SHARKS-INFO.txt",
+    "SHARKS-REPORT.txt",
     [
-      "SharksDownloaderBot Website Archive",
+      "SHARKS DOWNLOADER",
+      "Website Resource Archive",
+      "",
       `Website: ${origin}`,
-      `Pages: ${visitedPages.size}`,
-      `Files: ${files.size}`,
+      `Pages collected: ${visited.size}`,
+      `Files collected: ${files.size}`,
+      `Total size: ${(total / 1024 / 1024).toFixed(2)} MB`,
       `Skipped: ${skipped}`,
-      "This archive contains publicly accessible website resources.",
-      "Some dynamic website features may require an internet connection."
+      "",
+      "Only publicly accessible linked resources were collected.",
+      "Server-side source code is not extracted.",
+      "Some dynamic resources may not be included."
     ].join("\n")
   );
 
   const output = await zip.generateAsync({
     type: "nodebuffer",
     compression: "DEFLATE",
-    compressionOptions: { level: 6 }
+    compressionOptions: { level: 5 }
   });
 
-  if (output.length > LIMITS.zipSize) {
-    throw new Error("ZIP file exceeds maximum size");
+  if (output.length > CONFIG.MAX_ZIP_SIZE) {
+    throw new Error("ZIP exceeds the allowed size.");
   }
 
   return {
     buffer: output,
-    pages: visitedPages.size,
+    pages: visited.size,
     files: files.size,
-    skipped
+    skipped,
+    size: output.length
   };
 }
 
 async function telegram(method, body) {
-  const response = await fetch(`${API}/${method}`, {
+  const response = await fetch(`${TG}/${method}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
@@ -546,20 +597,22 @@ async function telegram(method, body) {
   const result = await response.json();
 
   if (!result.ok) {
-    throw new Error(result.description || "Telegram API error");
+    throw new Error(
+      result.description || "Telegram API error"
+    );
   }
 
   return result.result;
 }
 
-async function sendMessage(chatId, text) {
+async function message(chatId, text) {
   return telegram("sendMessage", {
     chat_id: chatId,
     text
   });
 }
 
-async function sendZIP(chatId, result) {
+async function sendArchive(chatId, result) {
   const form = new FormData();
 
   form.append("chat_id", String(chatId));
@@ -569,7 +622,7 @@ async function sendZIP(chatId, result) {
     new Blob([result.buffer], {
       type: "application/zip"
     }),
-    "Sharks-Website-Archive.zip"
+    "SHARKS-Website-Archive.zip"
   );
 
   form.append(
@@ -580,45 +633,46 @@ async function sendZIP(chatId, result) {
       `Pages: ${result.pages}`,
       `Files: ${result.files}`,
       `Skipped: ${result.skipped}`,
+      `ZIP: ${(result.size / 1024 / 1024).toFixed(2)} MB`,
       "",
-      "Powered by SharksDownloaderBot"
+      "Powered by SHARKS"
     ].join("\n")
   );
 
-  const response = await fetch(`${API}/sendDocument`, {
-    method: "POST",
-    body: form,
-    signal: AbortSignal.timeout(45000)
-  });
+  const response = await fetch(
+    `${TG}/sendDocument`,
+    {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(45000)
+    }
+  );
 
   const data = await response.json();
 
   if (!data.ok) {
-    throw new Error(data.description || "Upload failed");
+    throw new Error(
+      data.description || "Telegram upload failed"
+    );
   }
 }
 
-function getURL(text) {
+function extractURL(text) {
   const match = text.match(
-    /https?:\/\/[^\s<>"']+|(?:www\.)[^\s<>"']+/i
+    /https?:\/\/[^\s<>"']+/i
   );
 
   if (!match) return null;
 
-  let value = match[0].replace(/[),.!?]+$/, "");
-
-  if (value.startsWith("www.")) {
-    value = "https://" + value;
-  }
-
-  return value;
+  return match[0].replace(/[),.!?]+$/, "");
 }
 
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       status: "online",
-      bot: "SharksDownloaderBot"
+      bot: "SharksDownloaderBot",
+      version: "2.0.0"
     });
   }
 
@@ -634,18 +688,18 @@ export default async function handler(req, res) {
     });
   }
 
-  const receivedSecret =
-    req.headers["x-telegram-bot-api-secret-token"];
-
-  if (receivedSecret !== SECRET) {
+  if (
+    req.headers["x-telegram-bot-api-secret-token"] !== SECRET
+  ) {
     return res.status(403).json({
       error: "Unauthorized"
     });
   }
 
-  const message = req.body?.message;
-  const chatId = message?.chat?.id;
-  const text = message?.text || "";
+  const update = req.body;
+  const msg = update?.message;
+  const chatId = msg?.chat?.id;
+  const text = msg?.text || "";
 
   if (!chatId) {
     return res.status(200).json({ ok: true });
@@ -653,21 +707,19 @@ export default async function handler(req, res) {
 
   try {
     if (text === "/start") {
-      await sendMessage(
+      await message(
         chatId,
         [
-          "Welcome to SharksDownloaderBot.",
+          "Welcome to SHARKS DOWNLOADER.",
           "",
-          "Send a public website URL to create a ZIP archive of its accessible pages and resources.",
+          "Send a public website URL to archive its linked resources.",
           "",
-          "Maximum limits:",
-          "- 8 pages",
-          "- 40 files",
-          "- 2 MB per file",
-          "- 12 MB total resources",
+          "Supported formats:",
+          "HTML, CSS, JS, JSON, XML, TXT, MD, Python and more.",
           "",
-          "Only public website resources are supported.",
-          "Use /help for more information."
+          "The bot collects publicly accessible files only.",
+          "",
+          "Use /help for instructions."
         ].join("\n")
       );
 
@@ -675,39 +727,55 @@ export default async function handler(req, res) {
     }
 
     if (text === "/help") {
-      await sendMessage(
+      await message(
         chatId,
-        "Send a website URL starting with https:// or http://. The bot collects accessible resources from the same website and packages them into a ZIP file."
+        [
+          "How to use SHARKS DOWNLOADER:",
+          "",
+          "1. Send a public website URL.",
+          "2. Wait while the bot collects linked resources.",
+          "3. Receive a ZIP archive.",
+          "",
+          "Maximum limits:",
+          `Pages: ${CONFIG.MAX_PAGES}`,
+          `Files: ${CONFIG.MAX_FILES}`,
+          "File size: 3 MB",
+          "Total resources: 20 MB",
+          "",
+          "Private server files and hidden source code are not accessible."
+        ].join("\n")
       );
 
       return res.status(200).json({ ok: true });
     }
 
-    const input = getURL(text);
+    const url = extractURL(text);
 
-    if (!input) {
-      await sendMessage(
+    if (!url) {
+      await message(
         chatId,
-        "Please send a valid website URL."
+        "Send a valid public website URL beginning with https:// or http://."
       );
 
       return res.status(200).json({ ok: true });
     }
 
-    await sendMessage(
+    await message(
       chatId,
-      "Your website is being processed. Please wait..."
+      "Your website archive is being prepared. Please wait..."
     );
 
     try {
-      const result = await archiveWebsite(input);
-
-      await sendZIP(chatId, result);
+      const result = await archiveWebsite(url);
+      await sendArchive(chatId, result);
 
     } catch (error) {
-      await sendMessage(
+      console.error("Archive error:", error.message);
+
+      await message(
         chatId,
-        `Unable to archive this website.\n\nReason: ${error.message}`
+        "Unable to archive this website.\n\n" +
+        error.message
       );
     }
 
