@@ -1,35 +1,555 @@
-import * as cheerio from "cheerio";
+
+import { load } from "cheerio";
 import JSZip from "jszip";
 import ipaddr from "ipaddr.js";
-import dns from "node:dns/promises";
+import { Agent, fetch } from "undici";
+import dns from "node:dns";
 import net from "node:net";
+import { createHash } from "node:crypto";
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
-const ALLOWED_DOMAINS = (process.env.SITE_ALLOWLIST || "")
-  .split(",")
-  .map(x => x.trim().toLowerCase())
-  .filter(Boolean);
+const TOKEN = process.env.BOT_TOKEN;
+const SECRET = process.env.WEBHOOK_SECRET;
 
-const MAX_PAGES = 8;
-const MAX_FILES = 40;
-const MAX_FILE_SIZE = 2 * 1024 * 1024;
-const MAX_TOTAL_SIZE = 12 * 1024 * 1024;
+const API = `https://api.telegram.org/bot${TOKEN}`;
 
-const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
+const LIMITS = {
+  pages: 8,
+  files: 40,
+  fileSize: 2 * 1024 * 1024,
+  totalSize: 12 * 1024 * 1024,
+  zipSize: 45 * 1024 * 1024,
+  timeout: 8000,
+  redirects: 3
+};
 
-async function telegram(method, data) {
-  const response = await fetch(`${API}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data)
-  });
+const dnsLookup = (hostname, options, callback) => {
+  dns.lookup(
+    hostname,
+    { all: true, verbatim: true },
+    (error, addresses) => {
+      if (error) return callback(error);
 
-  if (!response.ok) {
-    throw new Error("Telegram API error");
+      if (!addresses.length) {
+        return callback(new Error("DNS lookup failed"));
+      }
+
+      try {
+        for (const item of addresses) {
+          const parsed = ipaddr.parse(item.address);
+
+          let range = parsed.range();
+
+          if (parsed.kind() === "ipv6" &&
+              range === "ipv4Mapped") {
+            range = parsed.toIPv4Address().range();
+          }
+
+          if (range !== "unicast") {
+            throw new Error("Private or restricted IP blocked");
+          }
+        }
+      } catch (error) {
+        return callback(error);
+      }
+
+      if (options.all) {
+        return callback(null, addresses);
+      }
+
+      callback(
+        null,
+        addresses[0].address,
+        addresses[0].family
+      );
+    }
+  );
+};
+
+function validateURL(value, origin) {
+  const url = new URL(value);
+
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new Error("Unsupported protocol");
   }
 
-  return response.json();
+  if (url.username || url.password) {
+    throw new Error("Credentials are not allowed");
+  }
+
+  if (net.isIP(url.hostname)) {
+    throw new Error("IP addresses are not allowed");
+  }
+
+  if (
+    url.port &&
+    !["80", "443"].includes(url.port)
+  ) {
+    throw new Error("Unsupported port");
+  }
+
+  const host = url.hostname.toLowerCase();
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw new Error("Restricted hostname");
+  }
+
+  if (origin && url.origin !== origin) {
+    throw new Error("External domain blocked");
+  }
+
+  url.hash = "";
+
+  return url;
+}
+
+async function safeFetch(value, origin, limit) {
+  let url = validateURL(value, origin);
+
+  for (let i = 0; i <= LIMITS.redirects; i++) {
+    const agent = new Agent({
+      connect: {
+        lookup: dnsLookup
+      }
+    });
+
+    let response;
+
+    try {
+      response = await fetch(url, {
+        dispatcher: agent,
+        redirect: "manual",
+        signal: AbortSignal.timeout(LIMITS.timeout),
+        headers: {
+          "User-Agent": "SharksDownloaderBot/1.0",
+          "Accept": "text/html,text/css,*/*"
+        }
+      });
+
+      if (
+        [301, 302, 303, 307, 308].includes(response.status)
+      ) {
+        const location = response.headers.get("location");
+
+        await response.body?.cancel();
+
+        if (!location || i === LIMITS.redirects) {
+          throw new Error("Too many redirects");
+        }
+
+        url = validateURL(
+          new URL(location, url).href,
+          origin
+        );
+
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const length = Number(
+        response.headers.get("content-length") || 0
+      );
+
+      if (length > limit) {
+        throw new Error("File too large");
+      }
+
+      const reader = response.body.getReader();
+      const chunks = [];
+      let size = 0;
+
+      while (true) {
+        const { done, value: chunk } = await reader.read();
+
+        if (done) break;
+
+        size += chunk.length;
+
+        if (size > limit) {
+          await reader.cancel();
+          throw new Error("File size limit exceeded");
+        }
+
+        chunks.push(Buffer.from(chunk));
+      }
+
+      return {
+        buffer: Buffer.concat(chunks),
+        type: response.headers.get("content-type") || "",
+        url
+      };
+
+    } finally {
+      await agent.close();
+    }
+  }
+
+  throw new Error("Request failed");
+}
+
+function cleanName(value) {
+  return value
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/\.\./g, "_")
+    .slice(0, 180);
+}
+
+function archivePath(url, isPage = false) {
+  let pathname = decodeURIComponent(url.pathname);
+
+  let parts = pathname.split("/")
+    .filter(Boolean)
+    .map(cleanName);
+
+  if (!parts.length) {
+    parts = ["index.html"];
+  }
+
+  let last = parts[parts.length - 1];
+
+  if (isPage) {
+    if (!last.toLowerCase().endsWith(".html")) {
+      parts.push("index.html");
+    }
+  } else if (
+    !last.includes(".") ||
+    last.endsWith(".")
+  ) {
+    parts[parts.length - 1] = "resource_" +
+      createHash("sha1")
+        .update(url.href)
+        .digest("hex")
+        .slice(0, 8);
+  }
+
+  if (url.search) {
+    const index = parts.length - 1;
+    const item = parts[index];
+    const dot = item.lastIndexOf(".");
+
+    const suffix = createHash("sha1")
+      .update(url.href)
+      .digest("hex")
+      .slice(0, 8);
+
+    parts[index] = dot > 0
+      ? `${item.slice(0, dot)}_${suffix}${item.slice(dot)}`
+      : `${item}_${suffix}`;
+  }
+
+  return parts.join("/");
+}
+
+function extractURLs($, base, origin) {
+  const results = new Set();
+
+  function add(value) {
+    if (!value || value.startsWith("#")) return;
+
+    try {
+      const url = validateURL(
+        new URL(value, base).href,
+        origin
+      );
+
+      results.add(url.href);
+    } catch {}
+  }
+
+  $("script[src], img[src], iframe[src], source[src], video[poster], audio[src], link[rel='stylesheet'][href], link[rel='icon'][href], link[rel='preload'][href]")
+    .each((_, el) => {
+      const node = $(el);
+
+      add(
+        node.attr("src") ||
+        node.attr("poster") ||
+        node.attr("href")
+      );
+    });
+
+  $("img[srcset], source[srcset]").each((_, el) => {
+    const srcset = $(el).attr("srcset") || "";
+
+    srcset.split(",").forEach(item => {
+      add(item.trim().split(/\s+/)[0]);
+    });
+  });
+
+  $("[style]").each((_, el) => {
+    const css = $(el).attr("style") || "";
+    extractCSSURLs(css, base, origin).forEach(x => results.add(x));
+  });
+
+  $("style").each((_, el) => {
+    const css = $(el).html() || "";
+    extractCSSURLs(css, base, origin).forEach(x => results.add(x));
+  });
+
+  $("a[href]").each((_, el) => {
+    add($(el).attr("href"));
+  });
+
+  return [...results];
+}
+
+function extractCSSURLs(css, base, origin) {
+  const results = [];
+
+  const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
+
+  let match;
+
+  while ((match = regex.exec(css))) {
+    try {
+      const url = validateURL(
+        new URL(match[1], base).href,
+        origin
+      );
+
+      results.push(url.href);
+    } catch {}
+  }
+
+  return results;
+}
+
+function isAssetAllowed(type, url) {
+  const mime = type.toLowerCase();
+
+  if (
+    mime.includes("text/html") ||
+    mime.includes("application/json") ||
+    mime.includes("application/xml")
+  ) {
+    return false;
+  }
+
+  if (
+    mime.startsWith("image/") ||
+    mime.startsWith("font/") ||
+    mime.startsWith("audio/") ||
+    mime.startsWith("video/") ||
+    mime.includes("javascript") ||
+    mime.includes("text/css") ||
+    mime.includes("application/font")
+  ) {
+    return true;
+  }
+
+  return /\.(css|js|mjs|png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf|eot)$/i
+    .test(new URL(url).pathname);
+}
+
+async function archiveWebsite(input) {
+  const start = validateURL(input);
+  const origin = start.origin;
+
+  const pagesQueue = [start.href];
+  const visitedPages = new Set();
+  const assetsQueue = new Set();
+
+  const files = new Map();
+
+  let totalSize = 0;
+  let skipped = 0;
+
+  function addFile(path, buffer) {
+    if (files.size >= LIMITS.files) {
+      return false;
+    }
+
+    if (totalSize + buffer.length > LIMITS.totalSize) {
+      return false;
+    }
+
+    if (files.has(path)) return true;
+
+    files.set(path, buffer);
+    totalSize += buffer.length;
+
+    return true;
+  }
+
+  while (
+    pagesQueue.length &&
+    visitedPages.size < LIMITS.pages
+  ) {
+    const pageURL = pagesQueue.shift();
+
+    if (visitedPages.has(pageURL)) continue;
+
+    visitedPages.add(pageURL);
+
+    try {
+      const result = await safeFetch(
+        pageURL,
+        origin,
+        LIMITS.fileSize
+      );
+
+      if (!result.type.toLowerCase().includes("text/html")) {
+        skipped++;
+        continue;
+      }
+
+      const html = result.buffer.toString("utf8");
+
+      const $ = load(html);
+
+      const pagePath = archivePath(
+        new URL(pageURL),
+        true
+      );
+
+      if (!addFile(pagePath, result.buffer)) {
+        skipped++;
+        break;
+      }
+
+      const discovered = extractURLs(
+        $,
+        pageURL,
+        origin
+      );
+
+      for (const value of discovered) {
+        const url = new URL(value);
+
+        if (
+          url.pathname.match(/\.(css|js|mjs|png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|otf)$/i)
+        ) {
+          assetsQueue.add(value);
+        } else if (
+          !visitedPages.has(value) &&
+          pagesQueue.length < LIMITS.pages
+        ) {
+          pagesQueue.push(value);
+        }
+      }
+
+    } catch {
+      skipped++;
+    }
+  }
+
+  const processedAssets = new Set();
+
+  while (
+    assetsQueue.size &&
+    files.size < LIMITS.files
+  ) {
+    const assetURL = [...assetsQueue].find(
+      x => !processedAssets.has(x)
+    );
+
+    if (!assetURL) break;
+
+    processedAssets.add(assetURL);
+
+    try {
+      const result = await safeFetch(
+        assetURL,
+        origin,
+        LIMITS.fileSize
+      );
+
+      if (!isAssetAllowed(result.type, assetURL)) {
+        skipped++;
+        continue;
+      }
+
+      const path = archivePath(
+        new URL(assetURL),
+        false
+      );
+
+      if (!addFile(path, result.buffer)) {
+        skipped++;
+        continue;
+      }
+
+      if (result.type.toLowerCase().includes("text/css")) {
+        const css = result.buffer.toString("utf8");
+
+        const nested = extractCSSURLs(
+          css,
+          assetURL,
+          origin
+        );
+
+        nested.forEach(x => assetsQueue.add(x));
+      }
+
+    } catch {
+      skipped++;
+    }
+  }
+
+  if (!files.size) {
+    throw new Error("No downloadable resources found");
+  }
+
+  const zip = new JSZip();
+
+  for (const [path, buffer] of files) {
+    zip.file(path, buffer);
+  }
+
+  zip.file(
+    "SHARKS-INFO.txt",
+    [
+      "SharksDownloaderBot Website Archive",
+      `Website: ${origin}`,
+      `Pages: ${visitedPages.size}`,
+      `Files: ${files.size}`,
+      `Skipped: ${skipped}`,
+      "This archive contains publicly accessible website resources.",
+      "Some dynamic website features may require an internet connection."
+    ].join("\n")
+  );
+
+  const output = await zip.generateAsync({
+    type: "nodebuffer",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 }
+  });
+
+  if (output.length > LIMITS.zipSize) {
+    throw new Error("ZIP file exceeds maximum size");
+  }
+
+  return {
+    buffer: output,
+    pages: visitedPages.size,
+    files: files.size,
+    skipped
+  };
+}
+
+async function telegram(method, body) {
+  const response = await fetch(`${API}/${method}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  const result = await response.json();
+
+  if (!result.ok) {
+    throw new Error(result.description || "Telegram API error");
+  }
+
+  return result.result;
 }
 
 async function sendMessage(chatId, text) {
@@ -39,389 +559,163 @@ async function sendMessage(chatId, text) {
   });
 }
 
-function allowedHost(host) {
-  host = host.toLowerCase();
-
-  return ALLOWED_DOMAINS.includes(host);
-}
-
-async function validateUrl(input, base) {
-  const url = new URL(input, base);
-
-  if (!["http:", "https:"].includes(url.protocol)) {
-    throw new Error("Invalid protocol");
-  }
-
-  if (url.username || url.password) {
-    throw new Error("Credentials are not allowed");
-  }
-
-  if (!allowedHost(url.hostname)) {
-    throw new Error("Domain is not authorized");
-  }
-
-  if (net.isIP(url.hostname)) {
-    throw new Error("IP addresses are not allowed");
-  }
-
-  const records = await dns.lookup(url.hostname, {
-    all: true,
-    verbatim: true
-  });
-
-  if (!records.length) {
-    throw new Error("DNS lookup failed");
-  }
-
-  for (const record of records) {
-    let address = ipaddr.parse(record.address);
-
-    if (address.kind() === "ipv6" &&
-        address.isIPv4MappedAddress()) {
-      address = address.toIPv4Address();
-    }
-
-    if (address.range() !== "unicast") {
-      throw new Error("Unsafe destination");
-    }
-  }
-
-  return url;
-}
-
-async function safeFetch(url, maxRedirects = 3) {
-  for (let i = 0; i <= maxRedirects; i++) {
-    await validateUrl(url.href);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-
-    let response;
-
-    try {
-      response = await fetch(url, {
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": "SharksDownloaderBot/1.0",
-          "Accept": "text/html,text/css,application/javascript,image/*,*/*;q=0.5"
-        }
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get("location");
-
-      if (!location || i === maxRedirects) {
-        throw new Error("Too many redirects");
-      }
-
-      url = await validateUrl(location, url);
-      continue;
-    }
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-
-    const declaredSize = Number(
-      response.headers.get("content-length") || 0
-    );
-
-    if (declaredSize > MAX_FILE_SIZE) {
-      throw new Error("File too large");
-    }
-
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-
-        size += value.length;
-
-        if (size > MAX_FILE_SIZE) {
-          await reader.cancel();
-          throw new Error("File too large");
-        }
-
-        chunks.push(value);
-      }
-    } catch (error) {
-      await reader.cancel().catch(() => {});
-      throw error;
-    }
-
-    return {
-      buffer: Buffer.concat(chunks),
-      contentType: response.headers.get("content-type") || ""
-    };
-  }
-
-  throw new Error("Request failed");
-}
-
-function pagePath(url) {
-  let pathname = decodeURIComponent(url.pathname);
-
-  if (pathname.endsWith("/")) {
-    pathname += "index.html";
-  } else if (!/\.[a-z0-9]{1,8}$/i.test(pathname)) {
-    pathname += "/index.html";
-  }
-
-  pathname = pathname.replace(/^\/+/, "");
-
-  if (pathname.includes("..")) {
-    throw new Error("Invalid path");
-  }
-
-  return `pages/${pathname}`;
-}
-
-function assetPath(url) {
-  let pathname = decodeURIComponent(url.pathname)
-    .replace(/^\/+/, "");
-
-  if (!pathname || pathname.includes("..")) {
-    return null;
-  }
-
-  return `assets/${pathname}`;
-}
-
-async function crawl(startUrl, chatId) {
-  const start = await validateUrl(startUrl);
-
-  const queue = [start];
-  const visited = new Set();
-  const zip = new JSZip();
-
-  let filesCount = 0;
-  let totalSize = 0;
-
-  while (queue.length &&
-         visited.size < MAX_PAGES &&
-         filesCount < MAX_FILES) {
-
-    const current = queue.shift();
-
-    if (visited.has(current.href)) continue;
-
-    visited.add(current.href);
-
-    try {
-      await sendMessage(
-        chatId,
-        `جاري فحص الصفحة ${visited.size}/${MAX_PAGES}\n${current.pathname}`
-      );
-
-      const result = await safeFetch(current);
-
-      if (!result.contentType.includes("text/html")) {
-        continue;
-      }
-
-      totalSize += result.buffer.length;
-
-      if (totalSize > MAX_TOTAL_SIZE) break;
-
-      const html = result.buffer.toString("utf8");
-      const $ = cheerio.load(html);
-
-      // Discover internal pages
-      $("a[href]").each((_, element) => {
-        try {
-          const href = $(element).attr("href");
-          const target = new URL(href, current);
-
-          target.hash = "";
-
-          if (
-            target.origin === start.origin &&
-            target.pathname.startsWith("/") &&
-            !visited.has(target.href) &&
-            !queue.some(x => x.href === target.href)
-          ) {
-            queue.push(target);
-          }
-        } catch {}
-      });
-
-      // Collect public same-origin resources
-      const resources = new Set();
-
-      $("script[src], img[src], source[src], video[poster], audio[src], link[rel='stylesheet'][href], link[rel='icon'][href]")
-        .each((_, element) => {
-          const $el = $(element);
-
-          const value =
-            $el.attr("src") ||
-            $el.attr("poster") ||
-            $el.attr("href");
-
-          if (!value) return;
-
-          try {
-            const target = new URL(value, current);
-
-            if (target.origin === start.origin) {
-              resources.add(target.href);
-            }
-          } catch {}
-        });
-
-      // Save HTML
-      zip.file(pagePath(current), result.buffer);
-      filesCount++;
-
-      for (const resource of resources) {
-        if (
-          filesCount >= MAX_FILES ||
-          totalSize >= MAX_TOTAL_SIZE
-        ) break;
-
-        try {
-          const target = await validateUrl(resource);
-
-          const asset = await safeFetch(target);
-
-          const path = assetPath(target);
-
-          if (!path) continue;
-
-          totalSize += asset.buffer.length;
-
-          if (totalSize > MAX_TOTAL_SIZE) break;
-
-          if (!zip.file(path)) {
-            zip.file(path, asset.buffer);
-            filesCount++;
-          }
-        } catch {
-          // Skip unavailable resources
-        }
-      }
-
-    } catch {
-      // Skip unavailable pages
-    }
-  }
-
-  if (!filesCount) {
-    throw new Error("No accessible files found");
-  }
-
-  await sendMessage(
-    chatId,
-    `تم جمع ${filesCount} ملف.\nجاري تجهيز الأرشيف...`
-  );
-
-  const archive = await zip.generateAsync({
-    type: "nodebuffer",
-    compression: "DEFLATE",
-    compressionOptions: { level: 5 }
-  });
-
-  if (archive.length > 45 * 1024 * 1024) {
-    throw new Error("ZIP exceeds Telegram upload limit");
-  }
-
+async function sendZIP(chatId, result) {
   const form = new FormData();
 
   form.append("chat_id", String(chatId));
 
   form.append(
     "document",
-    new Blob([archive], {
+    new Blob([result.buffer], {
       type: "application/zip"
     }),
-    "SharksDownloader.zip"
+    "Sharks-Website-Archive.zip"
+  );
+
+  form.append(
+    "caption",
+    [
+      "Website archive completed.",
+      "",
+      `Pages: ${result.pages}`,
+      `Files: ${result.files}`,
+      `Skipped: ${result.skipped}`,
+      "",
+      "Powered by SharksDownloaderBot"
+    ].join("\n")
   );
 
   const response = await fetch(`${API}/sendDocument`, {
     method: "POST",
-    body: form
+    body: form,
+    signal: AbortSignal.timeout(45000)
   });
 
-  if (!response.ok) {
-    throw new Error("Could not upload ZIP");
+  const data = await response.json();
+
+  if (!data.ok) {
+    throw new Error(data.description || "Upload failed");
+  }
+}
+
+function getURL(text) {
+  const match = text.match(
+    /https?:\/\/[^\s<>"']+|(?:www\.)[^\s<>"']+/i
+  );
+
+  if (!match) return null;
+
+  let value = match[0].replace(/[),.!?]+$/, "");
+
+  if (value.startsWith("www.")) {
+    value = "https://" + value;
   }
 
-  await sendMessage(
-    chatId,
-    `اكتملت العملية.\nالصفحات المفحوصة: ${visited.size}\nالملفات: ${filesCount}`
-  );
+  return value;
 }
 
 export default async function handler(req, res) {
+  if (req.method === "GET") {
+    return res.status(200).json({
+      status: "online",
+      bot: "SharksDownloaderBot"
+    });
+  }
+
   if (req.method !== "POST") {
     return res.status(405).json({
       error: "Method not allowed"
     });
   }
 
-  if (
-    !BOT_TOKEN ||
-    !WEBHOOK_SECRET ||
-    !ALLOWED_DOMAINS.length
-  ) {
+  if (!TOKEN || !SECRET) {
     return res.status(500).json({
-      error: "Server configuration missing"
+      error: "Missing environment variables"
     });
   }
 
-  if (
-    req.headers["x-telegram-bot-api-secret-token"] !==
-    WEBHOOK_SECRET
-  ) {
-    return res.status(401).json({
+  const receivedSecret =
+    req.headers["x-telegram-bot-api-secret-token"];
+
+  if (receivedSecret !== SECRET) {
+    return res.status(403).json({
       error: "Unauthorized"
     });
   }
 
   const message = req.body?.message;
   const chatId = message?.chat?.id;
-  const text = message?.text?.trim();
+  const text = message?.text || "";
 
-  if (!chatId || !text) {
+  if (!chatId) {
     return res.status(200).json({ ok: true });
   }
-
-  // Acknowledge webhook before processing.
-  res.status(200).json({ ok: true });
 
   try {
     if (text === "/start") {
       await sendMessage(
         chatId,
-        "Welcome to SharksDownloaderBot\n\nأرسل رابط موقع تملكه أو لديك تصريح بفحصه."
+        [
+          "Welcome to SharksDownloaderBot.",
+          "",
+          "Send a public website URL to create a ZIP archive of its accessible pages and resources.",
+          "",
+          "Maximum limits:",
+          "- 8 pages",
+          "- 40 files",
+          "- 2 MB per file",
+          "- 12 MB total resources",
+          "",
+          "Only public website resources are supported.",
+          "Use /help for more information."
+        ].join("\n")
       );
-      return;
+
+      return res.status(200).json({ ok: true });
     }
 
-    if (!/^https?:\/\//i.test(text)) {
-      await sendMessage(chatId, "أرسل رابطاً صحيحاً يبدأ بـ https://");
-      return;
+    if (text === "/help") {
+      await sendMessage(
+        chatId,
+        "Send a website URL starting with https:// or http://. The bot collects accessible resources from the same website and packages them into a ZIP file."
+      );
+
+      return res.status(200).json({ ok: true });
+    }
+
+    const input = getURL(text);
+
+    if (!input) {
+      await sendMessage(
+        chatId,
+        "Please send a valid website URL."
+      );
+
+      return res.status(200).json({ ok: true });
     }
 
     await sendMessage(
       chatId,
-      "تم استلام الرابط. جاري بدء الفحص..."
+      "Your website is being processed. Please wait..."
     );
 
-    await crawl(text, chatId);
+    try {
+      const result = await archiveWebsite(input);
+
+      await sendZIP(chatId, result);
+
+    } catch (error) {
+      await sendMessage(
+        chatId,
+        `Unable to archive this website.\n\nReason: ${error.message}`
+      );
+    }
+
+    return res.status(200).json({ ok: true });
 
   } catch (error) {
-    await sendMessage(
-      chatId,
-      `تعذر إكمال العملية.\n${error.message}`
-    ).catch(() => {});
+    console.error("Bot error:", error.message);
+
+    return res.status(200).json({ ok: true });
   }
 }
