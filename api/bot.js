@@ -18,43 +18,37 @@ const CONFIG = {
   MAX_FILE_SIZE: 3 * 1024 * 1024,
   MAX_TOTAL_SIZE: 20 * 1024 * 1024,
   MAX_ZIP_SIZE: 25 * 1024 * 1024,
-  TIMEOUT: 4000,
+  TIMEOUT: 5000,
   MAX_REDIRECTS: 3,
   MAX_DURATION: 38000
 };
 
+// Public resource extensions
 const EXTENSIONS = new Set([
   ".html", ".htm",
   ".css",
-  ".js", ".mjs",
+  ".js", ".mjs", ".cjs",
+  ".ts",
   ".json",
   ".xml",
   ".txt", ".md",
   ".py",
-  ".png", ".jpg", ".jpeg",
-  ".gif", ".webp", ".svg", ".ico",
-  ".woff", ".woff2", ".ttf", ".otf",
-  ".eot",
+  ".php",
+  ".map",
+  ".yaml", ".yml",
+  ".toml", ".csv",
+  ".svg", ".png", ".jpg", ".jpeg",
+  ".gif", ".webp", ".ico",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot",
   ".mp3", ".mp4", ".webm",
   ".pdf"
 ]);
 
-const CONTENT_TYPES = [
-  "text/html",
-  "text/css",
-  "text/javascript",
-  "application/javascript",
-  "application/json",
-  "application/xml",
-  "text/xml",
-  "text/plain",
-  "image/",
-  "font/",
-  "audio/",
-  "video/",
-  "application/pdf",
-  "application/wasm"
-];
+function getExtension(url) {
+  const pathname = new URL(url).pathname.toLowerCase();
+  const match = pathname.match(/\.([a-z0-9]{1,8})$/);
+  return match ? "." + match[1] : "";
+}
 
 function safeIP(address) {
   try {
@@ -82,7 +76,7 @@ function safeLookup(host, options, callback) {
 
       if (
         !addresses.length ||
-        addresses.some(item => !safeIP(item.address))
+        addresses.some(x => !safeIP(x.address))
       ) {
         return callback(
           new Error("Restricted network address")
@@ -143,7 +137,9 @@ async function fetchPublic(value, origin, limit) {
 
   for (let i = 0; i <= CONFIG.MAX_REDIRECTS; i++) {
     const agent = new Agent({
-      connect: { lookup: safeLookup }
+      connect: {
+        lookup: safeLookup
+      }
     });
 
     try {
@@ -225,24 +221,37 @@ async function fetchPublic(value, origin, limit) {
   throw new Error("Download failed");
 }
 
-function extension(url, type = "") {
-  const pathname = new URL(url).pathname.toLowerCase();
+function allowedType(type, url) {
+  const ext = getExtension(url);
 
-  const match = pathname.match(/\.([a-z0-9]{1,8})$/);
+  if (!EXTENSIONS.has(ext)) return false;
 
-  if (match) return "." + match[1];
+  const mime = type.toLowerCase();
 
-  if (type.includes("text/html")) return ".html";
-  if (type.includes("text/css")) return ".css";
-  if (type.includes("javascript")) return ".js";
-  if (type.includes("json")) return ".json";
-  if (type.includes("xml")) return ".xml";
-  if (type.includes("text/plain")) return ".txt";
-  if (type.includes("svg")) return ".svg";
-  if (type.includes("png")) return ".png";
-  if (type.includes("jpeg")) return ".jpg";
+  if (
+    mime.includes("text/html") ||
+    mime.includes("text/css") ||
+    mime.includes("javascript") ||
+    mime.includes("json") ||
+    mime.includes("xml") ||
+    mime.includes("text/plain") ||
+    mime.includes("text/x-python") ||
+    mime.includes("image/") ||
+    mime.includes("font/") ||
+    mime.includes("audio/") ||
+    mime.includes("video/") ||
+    mime.includes("application/pdf") ||
+    mime.includes("application/wasm") ||
+    mime.includes("application/octet-stream")
+  ) {
+    return true;
+  }
 
-  return "";
+  return false;
+}
+
+function isHTML(type) {
+  return type.includes("text/html");
 }
 
 function cleanPath(path) {
@@ -264,69 +273,58 @@ function filePath(url, type) {
   let path = decodeURIComponent(parsed.pathname);
 
   if (path.endsWith("/")) {
-    path += "index";
-  }
-
-  let ext = extension(url, type);
-
-  if (!ext) {
-    path += "_" + crypto
-      .createHash("sha1")
-      .update(url)
-      .digest("hex")
-      .slice(0, 8);
+    path += "index.html";
   }
 
   if (!path.includes(".")) {
-    path += ext || ".bin";
+    const ext = type.includes("text/html") ? ".html" : ".bin";
+    path += ext;
   }
 
-  const query = parsed.search
-    ? "_" + crypto
-        .createHash("sha1")
-        .update(parsed.search)
-        .digest("hex")
-        .slice(0, 7)
-    : "";
+  if (parsed.search) {
+    const hash = crypto
+      .createHash("sha1")
+      .update(parsed.search)
+      .digest("hex")
+      .slice(0, 7);
 
-  if (query) {
     const dot = path.lastIndexOf(".");
-    path = path.slice(0, dot) + query + path.slice(dot);
+
+    path =
+      path.slice(0, dot) +
+      "_" + hash +
+      path.slice(dot);
   }
 
   return cleanPath(path);
 }
 
-function allowedType(type, url) {
-  if (!type) return false;
+function extractCSS(css, base, origin) {
+  const results = new Set();
 
-  if (
-    type.includes("text/html") ||
-    type.includes("text/css") ||
-    type.includes("javascript") ||
-    type.includes("json") ||
-    type.includes("xml") ||
-    type.includes("text/plain") ||
-    type.includes("image/") ||
-    type.includes("font/") ||
-    type.includes("audio/") ||
-    type.includes("video/") ||
-    type.includes("application/pdf") ||
-    type.includes("application/wasm")
-  ) {
-    return true;
+  const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
+
+  let match;
+
+  while ((match = regex.exec(css))) {
+    try {
+      const url = validateURL(
+        new URL(match[1], base).href,
+        origin
+      );
+
+      if (EXTENSIONS.has(getExtension(url.href))) {
+        results.add(url.href);
+      }
+    } catch {}
   }
 
-  return false;
-}
-
-function isHTML(type) {
-  return type.includes("text/html");
+  return [...results];
 }
 
 function getLinks($, base, origin) {
-  const links = new Set();
   const pages = new Set();
+  const assets = new Set();
 
   function add(value, isPage = false) {
     if (!value) return;
@@ -337,10 +335,16 @@ function getLinks($, base, origin) {
         origin
       );
 
+      const href = url.href;
+
       if (isPage) {
-        pages.add(url.href);
+        if (!EXTENSIONS.has(getExtension(href))) {
+          pages.add(href);
+        } else {
+          assets.add(href);
+        }
       } else {
-        links.add(url.href);
+        assets.add(href);
       }
     } catch {}
   }
@@ -376,25 +380,14 @@ function getLinks($, base, origin) {
       $(el).html() ||
       "";
 
-    const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
-
-    let match;
-
-    while ((match = regex.exec(css))) {
-      add(match[1]);
-    }
+    extractCSS(css, base, origin)
+      .forEach(url => assets.add(url));
   });
 
   return {
     pages: [...pages],
-    assets: [...links]
+    assets: [...assets]
   };
-}
-
-function looksLikeResource(url) {
-  const ext = extension(url);
-
-  return EXTENSIONS.has(ext);
 }
 
 async function archiveWebsite(input) {
@@ -406,6 +399,7 @@ async function archiveWebsite(input) {
   const pages = [start.href];
   const visited = new Set();
   const assets = new Set();
+  const processedAssets = new Set();
   const files = new Map();
 
   let total = 0;
@@ -430,7 +424,7 @@ async function archiveWebsite(input) {
     return true;
   }
 
-  // Collect linked HTML pages and resources.
+  // 1. Collect HTML pages.
   while (
     pages.length &&
     visited.size < CONFIG.MAX_PAGES &&
@@ -470,28 +464,38 @@ async function archiveWebsite(input) {
       for (const page of found.pages) {
         if (
           visited.size + pages.length < CONFIG.MAX_PAGES &&
-          !visited.has(page) &&
-          !looksLikeResource(page)
+          !visited.has(page)
         ) {
           pages.push(page);
         }
       }
 
-      for (const asset of found.assets) {
-        assets.add(asset);
-      }
+      found.assets.forEach(x => assets.add(x));
 
     } catch {
       skipped++;
     }
   }
 
-  // Download publicly linked resources.
-  for (const asset of assets) {
-    if (expired() || files.size >= CONFIG.MAX_FILES) break;
+  // 2. Collect linked files and CSS resources.
+  const queue = [...assets];
+
+  while (
+    queue.length &&
+    files.size < CONFIG.MAX_FILES &&
+    !expired()
+  ) {
+    const asset = queue.shift();
+
+    if (processedAssets.has(asset)) continue;
+
+    processedAssets.add(asset);
 
     try {
-      if (!looksLikeResource(asset)) continue;
+      if (!EXTENSIONS.has(getExtension(asset))) {
+        skipped++;
+        continue;
+      }
 
       const result = await fetchPublic(
         asset,
@@ -508,25 +512,23 @@ async function archiveWebsite(input) {
 
       if (!save(path, result.buffer)) {
         skipped++;
+        continue;
       }
 
-      // Collect files referenced by CSS.
+      // Find resources inside CSS files.
       if (result.type.includes("text/css")) {
         const css = result.buffer.toString("utf8");
 
-        const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
+        const nested = extractCSS(
+          css,
+          asset,
+          origin
+        );
 
-        let match;
-
-        while ((match = regex.exec(css))) {
-          try {
-            const nested = validateURL(
-              new URL(match[1], asset).href,
-              origin
-            );
-
-            assets.add(nested.href);
-          } catch {}
+        for (const item of nested) {
+          if (!processedAssets.has(item)) {
+            queue.push(item);
+          }
         }
       }
 
@@ -541,6 +543,7 @@ async function archiveWebsite(input) {
     );
   }
 
+  // 3. Build ZIP archive.
   const zip = new JSZip();
 
   for (const [path, buffer] of files) {
@@ -584,6 +587,7 @@ async function archiveWebsite(input) {
   };
 }
 
+// Telegram API
 async function telegram(method, body) {
   const response = await fetch(`${TG}/${method}`, {
     method: "POST",
@@ -605,7 +609,7 @@ async function telegram(method, body) {
   return result.result;
 }
 
-async function message(chatId, text) {
+async function sendMessage(chatId, text) {
   return telegram("sendMessage", {
     chat_id: chatId,
     text
@@ -659,14 +663,21 @@ async function sendArchive(chatId, result) {
 
 function extractURL(text) {
   const match = text.match(
-    /https?:\/\/[^\s<>"']+/i
+    /https?:\/\/[^\s<>"']+|www\.[^\s<>"']+/i
   );
 
   if (!match) return null;
 
-  return match[0].replace(/[),.!?]+$/, "");
+  let url = match[0].replace(/[),.!?]+$/, "");
+
+  if (url.startsWith("www.")) {
+    url = "https://" + url;
+  }
+
+  return url;
 }
 
+// Vercel handler
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
@@ -688,16 +699,16 @@ export default async function handler(req, res) {
     });
   }
 
-  if (
-    req.headers["x-telegram-bot-api-secret-token"] !== SECRET
-  ) {
+  const receivedSecret =
+    req.headers["x-telegram-bot-api-secret-token"];
+
+  if (receivedSecret !== SECRET) {
     return res.status(403).json({
       error: "Unauthorized"
     });
   }
 
-  const update = req.body;
-  const msg = update?.message;
+  const msg = req.body?.message;
   const chatId = msg?.chat?.id;
   const text = msg?.text || "";
 
@@ -707,7 +718,7 @@ export default async function handler(req, res) {
 
   try {
     if (text === "/start") {
-      await message(
+      await sendMessage(
         chatId,
         [
           "Welcome to SHARKS DOWNLOADER.",
@@ -717,7 +728,7 @@ export default async function handler(req, res) {
           "Supported formats:",
           "HTML, CSS, JS, JSON, XML, TXT, MD, Python and more.",
           "",
-          "The bot collects publicly accessible files only.",
+          "Only publicly accessible resources are collected.",
           "",
           "Use /help for instructions."
         ].join("\n")
@@ -727,20 +738,19 @@ export default async function handler(req, res) {
     }
 
     if (text === "/help") {
-      await message(
+      await sendMessage(
         chatId,
         [
           "How to use SHARKS DOWNLOADER:",
           "",
           "1. Send a public website URL.",
-          "2. Wait while the bot collects linked resources.",
+          "2. Wait while resources are collected.",
           "3. Receive a ZIP archive.",
           "",
-          "Maximum limits:",
-          `Pages: ${CONFIG.MAX_PAGES}`,
-          `Files: ${CONFIG.MAX_FILES}`,
-          "File size: 3 MB",
-          "Total resources: 20 MB",
+          `Maximum pages: ${CONFIG.MAX_PAGES}`,
+          `Maximum files: ${CONFIG.MAX_FILES}`,
+          "Maximum file size: 3 MB",
+          "Maximum total resources: 20 MB",
           "",
           "Private server files and hidden source code are not accessible."
         ].join("\n")
@@ -752,27 +762,28 @@ export default async function handler(req, res) {
     const url = extractURL(text);
 
     if (!url) {
-      await message(
+      await sendMessage(
         chatId,
-        "Send a valid public website URL beginning with https:// or http://."
+        "Please send a valid public website URL."
       );
 
       return res.status(200).json({ ok: true });
     }
 
-    await message(
+    await sendMessage(
       chatId,
       "Your website archive is being prepared. Please wait..."
     );
 
     try {
       const result = await archiveWebsite(url);
+
       await sendArchive(chatId, result);
 
     } catch (error) {
       console.error("Archive error:", error.message);
 
-      await message(
+      await sendMessage(
         chatId,
         "Unable to archive this website.\n\n" +
         error.message
