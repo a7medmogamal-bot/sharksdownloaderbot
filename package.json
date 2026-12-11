@@ -1,14 +1,16 @@
+
 {
   "name": "sharks-downloader-bot",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "scripts": {
-    "start": "node api/bot.js"
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
     "cheerio": "^1.1.2",
     "ipaddr.js": "^2.2.0",
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.1",
+    "undici": "^7.16.0"
   }
 }
