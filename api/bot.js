@@ -9,40 +9,39 @@ const TOKEN = process.env.BOT_TOKEN;
 const SECRET = process.env.WEBHOOK_SECRET;
 const TG = `https://api.telegram.org/bot${TOKEN}`;
 
-const CONFIG = {
-  MAX_PAGES: 10,
-  MAX_FILES: 30,
-  MAX_FILE_SIZE: 3 * 1024 * 1024,
-  MAX_TOTAL_SIZE: 15 * 1024 * 1024,
-  TIMEOUT: 5000,
-  MAX_REDIRECTS: 3,
-  MAX_DURATION: 35000,
-  MAX_SEND_TIME: 18000
+const LIMITS = {
+  FILE_SIZE: 10 * 1024 * 1024,
+  PAGE_SIZE: 2 * 1024 * 1024,
+  TOTAL_SIZE: 15 * 1024 * 1024,
+  FILES: 3,
+  REDIRECTS: 4,
+  TIMEOUT: 15000
 };
 
 const EXTENSIONS = new Set([
-  ".html", ".htm", ".css",
-  ".js", ".mjs", ".cjs", ".ts",
-  ".json", ".xml", ".txt", ".md",
-  ".py", ".php", ".map",
-  ".yaml", ".yml", ".toml", ".csv",
-  ".svg", ".png", ".jpg", ".jpeg",
-  ".gif", ".webp", ".ico",
-  ".woff", ".woff2", ".ttf", ".otf", ".eot",
-  ".mp3", ".mp4", ".webm", ".pdf"
+  ".pdf", ".epub", ".mobi",
+  ".doc", ".docx", ".xls", ".xlsx",
+  ".ppt", ".pptx", ".txt", ".rtf",
+  ".csv", ".json", ".xml", ".md",
+  ".zip", ".rar", ".7z",
+  ".jpg", ".jpeg", ".png", ".gif",
+  ".webp", ".svg", ".ico",
+  ".mp4", ".webm", ".mov", ".m4v",
+  ".mp3", ".wav", ".ogg", ".m4a",
+  ".flac", ".aac"
 ]);
 
 function getExtension(value) {
   try {
     const path = new URL(value).pathname.toLowerCase();
-    const match = path.match(/\.([a-z0-9]{1,8})$/);
-    return match ? "." + match[1] : "";
+    const match = path.match(/\.[a-z0-9]{1,8}$/);
+    return match ? match[0] : "";
   } catch {
     return "";
   }
 }
 
-function safeIP(address) {
+function isPublicIP(address) {
   try {
     let ip = ipaddr.parse(address);
 
@@ -56,6 +55,50 @@ function safeIP(address) {
   }
 }
 
+async function checkHost(host) {
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    net.isIP(host)
+  ) {
+    throw new Error("This address is not allowed.");
+  }
+
+  const addresses = await dns.promises.lookup(host, {
+    all: true,
+    verbatim: true
+  });
+
+  if (
+    !addresses.length ||
+    addresses.some(item => !isPublicIP(item.address))
+  ) {
+    throw new Error("This server address is not allowed.");
+  }
+}
+
+function validateURL(value) {
+  const url = new URL(value);
+
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new Error("Only HTTP and HTTPS links are supported.");
+  }
+
+  if (url.username || url.password) {
+    throw new Error("Links containing credentials are not allowed.");
+  }
+
+  if (!["", "80", "443"].includes(url.port)) {
+    throw new Error("This port is not allowed.");
+  }
+
+  url.hash = "";
+  return url;
+}
+
 function safeLookup(host, options, callback) {
   dns.lookup(
     host,
@@ -65,9 +108,9 @@ function safeLookup(host, options, callback) {
 
       if (
         !addresses.length ||
-        addresses.some(item => !safeIP(item.address))
+        addresses.some(item => !isPublicIP(item.address))
       ) {
-        return callback(new Error("Restricted IP"));
+        return callback(new Error("Restricted address"));
       }
 
       if (options.all) {
@@ -83,107 +126,70 @@ function safeLookup(host, options, callback) {
   );
 }
 
-function validateURL(value, origin) {
-  const url = new URL(value);
+async function requestURL(input, maxSize) {
+  let url = validateURL(input);
 
-  if (!["http:", "https:"].includes(url.protocol)) {
-    throw new Error("Unsupported protocol");
-  }
+  for (let i = 0; i <= LIMITS.REDIRECTS; i++) {
+    await checkHost(url.hostname);
 
-  if (url.username || url.password) {
-    throw new Error("URL credentials are not allowed");
-  }
-
-  const host = url.hostname.toLowerCase();
-
-  if (
-    net.isIP(host) ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
-  ) {
-    throw new Error("Restricted hostname");
-  }
-
-  if (url.port && !["80", "443"].includes(url.port)) {
-    throw new Error("Restricted port");
-  }
-
-  if (origin && url.origin !== origin) {
-    throw new Error("External domain blocked");
-  }
-
-  url.hash = "";
-  return url;
-}
-
-async function fetchPublic(value, origin, limit) {
-  let url = validateURL(value, origin);
-
-  for (let i = 0; i <= CONFIG.MAX_REDIRECTS; i++) {
     const agent = new Agent({
-      connect: { lookup: safeLookup }
+      connect: {
+        lookup: safeLookup
+      }
     });
 
     try {
       const response = await fetch(url, {
         dispatcher: agent,
         redirect: "manual",
-        signal: AbortSignal.timeout(CONFIG.TIMEOUT),
+        signal: AbortSignal.timeout(LIMITS.TIMEOUT),
         headers: {
-          "User-Agent": "SharksDownloaderBot/3.0",
+          "User-Agent": "SHARKS-DOWNLOADER/2.0",
           "Accept": "*/*"
         }
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
+
         await response.body?.cancel();
 
-        if (!location || i === CONFIG.MAX_REDIRECTS) {
-          throw new Error("Redirect limit reached");
+        if (!location || i === LIMITS.REDIRECTS) {
+          throw new Error("Redirect limit reached.");
         }
 
-        url = validateURL(
-          new URL(location, url).href,
-          origin
-        );
-
+        url = validateURL(new URL(location, url).href);
         continue;
       }
 
       if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(`HTTP ${response.status}`);
+        throw new Error(`Source returned HTTP ${response.status}.`);
       }
 
-      const type = (
-        response.headers.get("content-type") || ""
-      ).toLowerCase();
-
-      const length = Number(
+      const size = Number(
         response.headers.get("content-length") || 0
       );
 
-      if (length > limit) {
+      if (size > maxSize) {
         await response.body?.cancel();
-        throw new Error("File too large");
+        throw new Error("File exceeds the size limit.");
       }
 
       const reader = response.body.getReader();
       const chunks = [];
-      let size = 0;
+      let total = 0;
 
       while (true) {
         const { done, value } = await reader.read();
+
         if (done) break;
 
-        size += value.length;
+        total += value.length;
 
-        if (size > limit) {
+        if (total > maxSize) {
           await reader.cancel();
-          throw new Error("File size exceeded");
+          throw new Error("File exceeds the size limit.");
         }
 
         chunks.push(Buffer.from(value));
@@ -191,8 +197,12 @@ async function fetchPublic(value, origin, limit) {
 
       return {
         buffer: Buffer.concat(chunks),
-        type,
-        url
+        type: (
+          response.headers.get("content-type") || ""
+        ).split(";")[0].trim().toLowerCase(),
+        disposition:
+          response.headers.get("content-disposition") || "",
+        url: url.href
       };
 
     } finally {
@@ -200,411 +210,249 @@ async function fetchPublic(value, origin, limit) {
     }
   }
 
-  throw new Error("Download failed");
+  throw new Error("Unable to retrieve this link.");
 }
 
-function allowedType(type, url) {
-  const ext = getExtension(url);
+function getName(result) {
+  let name = "";
+
+  const utf8 = result.disposition.match(
+    /filename\*=UTF-8''([^;]+)/i
+  );
+
+  if (utf8) {
+    try {
+      name = decodeURIComponent(utf8[1]);
+    } catch {}
+  }
+
+  if (!name) {
+    const regular = result.disposition.match(
+      /filename="?([^";]+)"?/i
+    );
+
+    if (regular) name = regular[1];
+  }
+
+  if (!name) {
+    try {
+      name = decodeURIComponent(
+        new URL(result.url).pathname.split("/").pop()
+      );
+    } catch {}
+  }
+
+  if (!name || name === "/") {
+    name = "download";
+  }
+
+  return name
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .slice(0, 120);
+}
+
+function isDownloadable(result) {
+  const ext = getExtension(result.url);
 
   if (!EXTENSIONS.has(ext)) return false;
 
-  const mime = type.toLowerCase();
+  const type = result.type;
 
   return (
-    mime.includes("text/") ||
-    mime.includes("javascript") ||
-    mime.includes("json") ||
-    mime.includes("xml") ||
-    mime.includes("image/") ||
-    mime.includes("font/") ||
-    mime.includes("audio/") ||
-    mime.includes("video/") ||
-    mime.includes("application/pdf") ||
-    mime.includes("application/wasm") ||
-    mime.includes("application/octet-stream")
+    type === "application/octet-stream" ||
+    type.startsWith("application/") ||
+    type.startsWith("image/") ||
+    type.startsWith("video/") ||
+    type.startsWith("audio/") ||
+    type.startsWith("text/")
   );
 }
 
-function cleanPath(path) {
-  return path
-    .split("/")
-    .filter(Boolean)
-    .map(part =>
-      part
-        .replace(/[<>:"\\|?*\x00-\x1f]/g, "_")
-        .replace(/\.\./g, "_")
-        .slice(0, 100)
-    )
-    .join("/");
-}
+function findFileLinks(html, pageURL) {
+  const $ = cheerio.load(html);
+  const found = new Set();
 
-function filePath(value) {
-  const url = new URL(value);
-  let path = decodeURIComponent(url.pathname);
+  const selectors = [
+    "a[href]",
+    "source[src]",
+    "video[src]",
+    "audio[src]",
+    "iframe[src]",
+    "embed[src]",
+    "object[data]"
+  ];
 
-  if (!path || path.endsWith("/")) {
-    path += "index.html";
-  }
+  for (const selector of selectors) {
+    $(selector).each((_, element) => {
+      const node = $(element);
 
-  if (url.search) {
-    const hash = Buffer.from(url.search)
-      .toString("base64url")
-      .slice(0, 8);
+      const value =
+        node.attr("href") ||
+        node.attr("src") ||
+        node.attr("data");
 
-    const dot = path.lastIndexOf(".");
-    path = path.slice(0, dot) + "_" + hash + path.slice(dot);
-  }
+      if (!value) return;
 
-  return cleanPath(path);
-}
+      try {
+        const url = new URL(value, pageURL);
 
-function extractCSS(css, base, origin) {
-  const results = new Set();
-  const regex = /url\(\s*['"]?([^'")]+)['"]?\s*\)/gi;
-  let match;
-
-  while ((match = regex.exec(css))) {
-    try {
-      const url = validateURL(
-        new URL(match[1], base).href,
-        origin
-      );
-
-      if (EXTENSIONS.has(getExtension(url.href))) {
-        results.add(url.href);
-      }
-    } catch {}
-  }
-
-  return [...results];
-}
-
-function getLinks($, base, origin) {
-  const pages = new Set();
-  const assets = new Set();
-
-  function add(value, page = false) {
-    if (!value) return;
-
-    try {
-      const url = validateURL(
-        new URL(value, base).href,
-        origin
-      );
-
-      if (page && !EXTENSIONS.has(getExtension(url.href))) {
-        pages.add(url.href);
-      } else {
-        assets.add(url.href);
-      }
-    } catch {}
-  }
-
-  $("a[href], area[href]").each((_, el) => {
-    add($(el).attr("href"), true);
-  });
-
-  $(
-    "script[src], img[src], source[src], video[poster]," +
-    "audio[src], iframe[src], link[href]"
-  ).each((_, el) => {
-    const node = $(el);
-    add(
-      node.attr("src") ||
-      node.attr("poster") ||
-      node.attr("href")
-    );
-  });
-
-  $("[srcset]").each((_, el) => {
-    ($(el).attr("srcset") || "")
-      .split(",")
-      .forEach(item => add(item.trim().split(/\s+/)[0]));
-  });
-
-  $("style, [style]").each((_, el) => {
-    const css = $(el).attr("style") || $(el).html() || "";
-    extractCSS(css, base, origin)
-      .forEach(url => assets.add(url));
-  });
-
-  return {
-    pages: [...pages],
-    assets: [...assets]
-  };
-}
-
-async function archiveWebsite(input) {
-  const start = validateURL(input);
-  const origin = start.origin;
-  const started = Date.now();
-
-  const pages = [start.href];
-  const visited = new Set();
-  const assets = new Set();
-  const processed = new Set();
-  const files = new Map();
-
-  let total = 0;
-  let skipped = 0;
-
-  function expired() {
-    return Date.now() - started > CONFIG.MAX_DURATION;
-  }
-
-  function save(url, result) {
-    if (files.size >= CONFIG.MAX_FILES) return false;
-    if (total + result.buffer.length > CONFIG.MAX_TOTAL_SIZE) return false;
-
-    const name = filePath(url);
-
-    if (files.has(name)) return true;
-
-    files.set(name, {
-      name,
-      buffer: result.buffer,
-      type: result.type
-    });
-
-    total += result.buffer.length;
-    return true;
-  }
-
-  // Collect linked HTML pages.
-  while (
-    pages.length &&
-    visited.size < CONFIG.MAX_PAGES &&
-    !expired()
-  ) {
-    const current = pages.shift();
-    if (visited.has(current)) continue;
-
-    visited.add(current);
-
-    try {
-      const result = await fetchPublic(
-        current,
-        origin,
-        CONFIG.MAX_FILE_SIZE
-      );
-
-      if (!result.type.includes("text/html")) {
-        skipped++;
-        continue;
-      }
-
-      const $ = cheerio.load(result.buffer.toString("utf8"));
-
-      if (!save(current, result)) {
-        skipped++;
-        continue;
-      }
-
-      const found = getLinks($, current, origin);
-
-      for (const page of found.pages) {
         if (
-          visited.size + pages.length < CONFIG.MAX_PAGES &&
-          !visited.has(page)
+          ["http:", "https:"].includes(url.protocol) &&
+          EXTENSIONS.has(getExtension(url.href))
         ) {
-          pages.push(page);
+          found.add(url.href);
         }
-      }
-
-      found.assets.forEach(url => assets.add(url));
-
-    } catch {
-      skipped++;
-    }
+      } catch {}
+    });
   }
 
-  // Collect linked public files.
-  const queue = [...assets];
-
-  while (
-    queue.length &&
-    files.size < CONFIG.MAX_FILES &&
-    !expired()
-  ) {
-    const asset = queue.shift();
-
-    if (processed.has(asset)) continue;
-    processed.add(asset);
-
-    if (!EXTENSIONS.has(getExtension(asset))) continue;
-
-    try {
-      const result = await fetchPublic(
-        asset,
-        origin,
-        CONFIG.MAX_FILE_SIZE
-      );
-
-      if (!allowedType(result.type, asset)) {
-        skipped++;
-        continue;
-      }
-
-      if (!save(asset, result)) {
-        skipped++;
-        continue;
-      }
-
-      if (result.type.includes("text/css")) {
-        const css = result.buffer.toString("utf8");
-
-        extractCSS(css, asset, origin).forEach(url => {
-          if (!processed.has(url)) queue.push(url);
-        });
-      }
-
-    } catch {
-      skipped++;
-    }
-  }
-
-  if (!files.size) {
-    throw new Error("No publicly accessible files found.");
-  }
-
-  return {
-    filesList: [...files.values()],
-    pages: visited.size,
-    files: files.size,
-    skipped,
-    size: total
-  };
+  return [...found].slice(0, LIMITS.FILES);
 }
 
-// Telegram API
-async function telegram(method, body) {
-  const response = await fetch(`${TG}/${method}`, {
+async function collectFiles(input) {
+  const page = await requestURL(
+    input,
+    LIMITS.PAGE_SIZE
+  );
+
+  const directFile = isDownloadable(page);
+
+  if (directFile) {
+    return [{
+      buffer: page.buffer,
+      name: getName(page),
+      type: page.type || "application/octet-stream"
+    }];
+  }
+
+  if (
+    !page.type.includes("text/html") &&
+    !page.type.includes("application/xhtml+xml")
+  ) {
+    throw new Error(
+      "This link does not point to a supported public file or web page."
+    );
+  }
+
+  const links = findFileLinks(
+    page.buffer.toString("utf8"),
+    page.url
+  );
+
+  if (!links.length) {
+    throw new Error(
+      "No publicly linked downloadable files were found on this page."
+    );
+  }
+
+  const files = [];
+  let total = 0;
+
+  for (const link of links) {
+    if (files.length >= LIMITS.FILES) break;
+
+    try {
+      const result = await requestURL(
+        link,
+        LIMITS.FILE_SIZE
+      );
+
+      if (!isDownloadable(result)) continue;
+
+      const file = {
+        buffer: result.buffer,
+        name: getName(result),
+        type: result.type || "application/octet-stream"
+      };
+
+      if (total + file.buffer.length > LIMITS.TOTAL_SIZE) {
+        break;
+      }
+
+      total += file.buffer.length;
+      files.push(file);
+
+    } catch (error) {
+      console.error("Source skipped:", error.message);
+    }
+  }
+
+  if (!files.length) {
+    throw new Error(
+      "No supported downloadable files could be retrieved."
+    );
+  }
+
+  return files;
+}
+
+async function sendMessage(chatId, text) {
+  const response = await fetch(`${TG}/sendMessage`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      chat_id: chatId,
+      text
+    }),
     signal: AbortSignal.timeout(15000)
   });
 
   const data = await response.json();
 
   if (!data.ok) {
-    throw new Error(data.description || "Telegram API error");
+    throw new Error(data.description || "Telegram message failed.");
   }
 
   return data.result;
 }
 
-async function sendMessage(chatId, text) {
-  return telegram("sendMessage", {
-    chat_id: chatId,
-    text
-  });
-}
+async function sendDocument(chatId, file) {
+  const form = new FormData();
 
-// Send files individually.
-async function sendArchive(chatId, result) {
-  await sendMessage(
-    chatId,
-    [
-      "Website collection completed.",
-      "",
-      `Pages: ${result.pages}`,
-      `Files: ${result.files}`,
-      `Skipped: ${result.skipped}`,
-      "",
-      "Sending files individually..."
-    ].join("\n")
+  const document = new File(
+    [file.buffer],
+    file.name,
+    {
+      type: file.type || "application/octet-stream"
+    }
   );
 
-  let sent = 0;
-  let failed = 0;
+  form.append("chat_id", String(chatId));
+  form.append("document", document);
 
-  const started = Date.now();
+  const response = await fetch(`${TG}/sendDocument`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(30000)
+  });
 
-  for (const file of result.filesList) {
-    if (
-      Date.now() - started > CONFIG.MAX_SEND_TIME
-    ) {
-      failed += result.filesList.length - sent - failed;
-      break;
-    }
+  const data = await response.json();
 
-    try {
-      const form = new FormData();
-
-      const document = new File(
-        [file.buffer],
-        file.name.split("/").pop(),
-        {
-          type: file.type || "application/octet-stream"
-        }
-      );
-
-      form.append("chat_id", String(chatId));
-      form.append("document", document);
-
-      const response = await fetch(
-        `${TG}/sendDocument`,
-        {
-          method: "POST",
-          body: form,
-          signal: AbortSignal.timeout(20000)
-        }
-      );
-
-      const data = await response.json();
-
-      if (!data.ok) {
-        failed++;
-        continue;
-      }
-
-      sent++;
-
-    } catch (error) {
-      failed++;
-      console.error("Send error:", error.message);
-    }
+  if (!data.ok) {
+    throw new Error(data.description || "Telegram upload failed.");
   }
 
-  await sendMessage(
-    chatId,
-    [
-      "SHARKS DOWNLOAD REPORT",
-      "",
-      `Successfully sent: ${sent}`,
-      `Failed: ${failed}`,
-      "",
-      "Powered by SHARKS"
-    ].join("\n")
-  );
+  return data.result;
 }
 
 function extractURL(text) {
   const match = text.match(
-    /https?:\/\/[^\s<>"']+|www\.[^\s<>"']+/i
+    /https?:\/\/[^\s<>"']+/i
   );
 
-  if (!match) return null;
-
-  let value = match[0].replace(/[),.!?]+$/, "");
-
-  if (value.startsWith("www.")) {
-    value = "https://" + value;
-  }
-
-  return value;
+  return match
+    ? match[0].replace(/[),.!?]+$/, "")
+    : null;
 }
 
-// Vercel handler
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       status: "online",
-      bot: "SharksDownloaderBot",
-      version: "3.0.0"
+      bot: "SHARKS DOWNLOADER",
+      version: "2.0.0"
     });
   }
 
@@ -628,9 +476,9 @@ export default async function handler(req, res) {
     });
   }
 
-  const msg = req.body?.message;
-  const chatId = msg?.chat?.id;
-  const text = msg?.text || "";
+  const message = req.body?.message;
+  const chatId = message?.chat?.id;
+  const text = message?.text || "";
 
   if (!chatId) {
     return res.status(200).json({ ok: true });
@@ -641,16 +489,15 @@ export default async function handler(req, res) {
       await sendMessage(
         chatId,
         [
-          "Welcome to SHARKS DOWNLOADER.",
+          "SHARKS DOWNLOADER",
           "",
-          "Send a public website URL.",
+          "Send a public download link.",
           "",
-          "Supported formats:",
-          "HTML, CSS, JS, JSON, XML, TXT, MD, Python and more.",
+          "Supported files:",
+          "Books, documents, images, videos, audio and archives.",
           "",
-          "Files will be sent individually.",
-          "",
-          "Only publicly accessible linked resources are collected.",
+          "The bot processes files temporarily.",
+          "No permanent file storage.",
           "",
           "Use /help for instructions."
         ].join("\n")
@@ -663,18 +510,16 @@ export default async function handler(req, res) {
       await sendMessage(
         chatId,
         [
-          "How to use SHARKS DOWNLOADER:",
+          "HOW TO USE",
           "",
-          "1. Send a public website URL.",
-          "2. Wait for collection.",
-          "3. Receive individual files.",
+          "1. Send a public link.",
+          "2. Wait for the link to be checked.",
+          "3. Receive supported files.",
           "",
-          `Maximum pages: ${CONFIG.MAX_PAGES}`,
-          `Maximum files: ${CONFIG.MAX_FILES}`,
-          "Maximum file size: 3 MB",
-          "Maximum total size: 15 MB",
+          `Maximum file size: ${LIMITS.FILE_SIZE / 1024 / 1024} MB`,
+          `Maximum files per request: ${LIMITS.FILES}`,
           "",
-          "Server-side source code is not accessible."
+          "Protected or unsupported sources may not work."
         ].join("\n")
       );
 
@@ -686,7 +531,7 @@ export default async function handler(req, res) {
     if (!url) {
       await sendMessage(
         chatId,
-        "Please send a valid public website URL."
+        "Please send a valid HTTP or HTTPS link."
       );
 
       return res.status(200).json({ ok: true });
@@ -694,20 +539,35 @@ export default async function handler(req, res) {
 
     await sendMessage(
       chatId,
-      "Collecting website resources. Please wait..."
+      "Checking your link. Please wait..."
     );
 
     try {
-      const result = await archiveWebsite(url);
-      await sendArchive(chatId, result);
-
-    } catch (error) {
-      console.error("Archive error:", error.message);
+      const files = await collectFiles(url);
 
       await sendMessage(
         chatId,
-        "Unable to collect website resources.\n\n" +
-        error.message
+        `Found ${files.length} downloadable file(s). Sending now...`
+      );
+
+      let sent = 0;
+
+      for (const file of files) {
+        await sendDocument(chatId, file);
+        sent++;
+      }
+
+      await sendMessage(
+        chatId,
+        `Download completed.\nFiles sent: ${sent}`
+      );
+
+    } catch (error) {
+      console.error("Download error:", error.message);
+
+      await sendMessage(
+        chatId,
+        `Unable to download this link.\n\n${error.message}`
       );
     }
 
