@@ -1,7 +1,7 @@
 
 {
   "name": "sharks-downloader-bot",
-  "version": "3.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,6 @@
   "dependencies": {
     "cheerio": "^1.1.2",
     "ipaddr.js": "^2.2.0",
-    "undici": "^7.16.0"
+    "undici": "^6.21.3"
   }
 }
